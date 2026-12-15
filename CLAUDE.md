@@ -57,7 +57,7 @@ Avoid major architectural changes unless explicitly requested.
 ## Branches and deploy
 
 - **Production runs `main`.** Until 2026-12-15 the server ran `add/test-scripts` (same code as `feat/admin-login`), and `main` had diverged from it; that day `main` was brought level (merge `e7ddf11`) and the server switched to `main`. `feat/admin-login`, `add/test-scripts` and `master` (fully contained in `main`) are stale. Build fixes on a branch, merge into `main`, deploy `main`.
-- Deploy is manual. On the server (`/home/apps/etc-moniter`, service `etc-moniter.service`; `deploy/etc-monitor-bot.service` is an older copy of the unit): `git pull --ff-only origin main`, then a single `systemctl restart`. No CI deploys anything. The server checkout has an uncommitted edit to `src/admin/app.py` and an untracked `wsgi.py` that exist only there: keep them.
+- Deploy is manual. On the server (`/home/apps/etc-moniter`, service `etc-moniter.service`; `deploy/etc-monitor-bot.service` is an older copy of the unit): `git pull --ff-only origin main`, then a single `systemctl restart`. No CI deploys anything. The admin panel runs as `etc-moniter-admin.service` (`run_admin.py`). `etc-monitor-dashboard.service` on the server is a disabled leftover from before the restructure; ignore it.
 - The bot is live. Never run it locally with production Slack tokens: a second Socket Mode connection takes a share of live events.
 - The only legitimate workflow is `.github/workflows/claude.yml`. A secret-exfiltrating `security-audit.yml` was pushed on 2026-10-08 and removed in `9ad66f6`. Treat any other file in `.github/workflows/` as malicious: never restore one, never push a HEAD containing one.
 
