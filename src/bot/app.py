@@ -263,17 +263,24 @@ class SlackBot:
         """Send morning summaries to all users with pending reminders.
 
         Fetches all pending reminders, groups by user, and sends summaries.
-        Only sends for reminders where deadline is still in the future.
+        Only includes reminders whose deadline is still in the future and falls
+        today or tomorrow (IST), so each task is summarised on the morning before
+        its deadline day and on the deadline day itself.
         """
         try:
-            from src.utils.timezone import now_ist
+            from datetime import timedelta
+            from src.utils.timezone import now_ist, to_ist
             logger.info('Starting morning summary generation')
 
             # Get all pending reminders
             pending_reminders = self.reminder_repo.get_pending()
             current_time = now_ist()
 
-            # Filter to only reminders with future deadlines
+            # Summary window: today and tomorrow (IST calendar dates)
+            today = current_time.date()
+            summary_dates = (today, today + timedelta(days=1))
+
+            # Filter to reminders with future deadlines that fall in the summary window
             future_reminders = []
             for reminder in pending_reminders:
                 if reminder.deadline_datetime:
@@ -282,11 +289,11 @@ class SlackBot:
                     if deadline_time.tzinfo is None:
                         deadline_time = make_aware(deadline_time)
 
-                    if deadline_time > current_time:
+                    if deadline_time > current_time and to_ist(deadline_time).date() in summary_dates:
                         future_reminders.append(reminder)
 
             if not future_reminders:
-                logger.info('No pending reminders with future deadlines for morning summary')
+                logger.info('No pending reminders due today or tomorrow for morning summary')
                 return
 
             # Group reminders by user
@@ -302,7 +309,8 @@ class SlackBot:
                 self.notification_service.send_morning_summary(
                     user_id,
                     reminders,
-                    ai_service=self.ai_parser
+                    ai_service=self.ai_parser,
+                    due_soon=True
                 )
 
             logger.success(f'Morning summaries sent to {len(user_reminders)} users')

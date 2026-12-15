@@ -438,7 +438,8 @@ class NotificationService:
         self,
         user_id: str,
         reminders: list,
-        ai_service=None
+        ai_service=None,
+        due_soon: bool = False
     ) -> bool:
         """Send morning summary of pending tasks to a user.
 
@@ -449,6 +450,8 @@ class NotificationService:
             user_id: Slack user ID to send summary to
             reminders: List of Reminder objects
             ai_service: Optional AI service for rephrasing (GeminiService)
+            due_soon: True when reminders holds only tasks due today or tomorrow
+                (the daily summary), so the heading says so instead of "pending"
 
         Returns:
             True if sent successfully, False otherwise
@@ -499,7 +502,11 @@ class NotificationService:
 
             # Create summary message
             message = f"{greeting} <@{user_id}>!\n\n"
-            message += f"You have {len(tasks)} pending task{'s' if len(tasks) > 1 else ''}:\n\n"
+            task_word = f"task{'s' if len(tasks) > 1 else ''}"
+            if due_soon:
+                message += f"You have {len(tasks)} {task_word} due today or tomorrow:\n\n"
+            else:
+                message += f"You have {len(tasks)} pending {task_word}:\n\n"
             message += '\n'.join(tasks)
 
             # Send as DM
