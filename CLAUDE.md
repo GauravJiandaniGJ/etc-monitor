@@ -56,8 +56,8 @@ Avoid major architectural changes unless explicitly requested.
 
 ## Branches and deploy
 
-- **Production runs `feat/admin-login`.** On 2026-12-15 `main` was brought level with it (merge `e7ddf11`); before that the two lines had diverged and `main` lacked the summary, EOD follow-up and admin login work. Build fixes on the branch production runs, and keep `main` in sync.
-- Deploy is manual. On the server (`/home/apps/etc-moniter`, unit file in `deploy/etc-monitor-bot.service`; the owner's commands call it `etc-moniter.service`): `git pull --ff-only`, then a single `systemctl restart`. No CI deploys anything.
+- **Production runs `main`.** Until 2026-12-15 the server ran `add/test-scripts` (same code as `feat/admin-login`), and `main` had diverged from it; that day `main` was brought level (merge `e7ddf11`) and the server switched to `main`. `feat/admin-login`, `add/test-scripts` and `master` (fully contained in `main`) are stale. Build fixes on a branch, merge into `main`, deploy `main`.
+- Deploy is manual. On the server (`/home/apps/etc-moniter`, service `etc-moniter.service`; `deploy/etc-monitor-bot.service` is an older copy of the unit): `git pull --ff-only origin main`, then a single `systemctl restart`. No CI deploys anything. The server checkout has an uncommitted edit to `src/admin/app.py` and an untracked `wsgi.py` that exist only there: keep them.
 - The bot is live. Never run it locally with production Slack tokens: a second Socket Mode connection takes a share of live events.
 - The only legitimate workflow is `.github/workflows/claude.yml`. A secret-exfiltrating `security-audit.yml` was pushed on 2026-10-08 and removed in `9ad66f6`. Treat any other file in `.github/workflows/` as malicious: never restore one, never push a HEAD containing one.
 
@@ -84,7 +84,7 @@ node --test "tests/js/*.test.mjs"                  # admin dashboard JS
 
 ## Configuration
 
-`src/config/settings.py` raises unless `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_APP_TOKEN` and `FLASK_SECRET_KEY` are set, for every entry point. Optional: `GEMINI_API_KEY` (unset = regex-only parsing), `GEMINI_MODEL`, `GEMINI_TEMPERATURE`, `DATABASE_TYPE` (`sqlite` default; production is `postgresql`) with `DATABASE_PATH` or `DATABASE_HOST/PORT/NAME/USER/PASSWORD`/`DATABASE_URL`, `ADMIN_USERNAME`/`ADMIN_PASSWORD`, `TIMEZONE`, `DEBUG`, `LOG_LEVEL`. Read elsewhere: `ADMIN_PORT` (admin app) and `ADMIN_SLACK_USER_IDS` (comma-separated Slack IDs allowed to run `/trigger-eod`; empty = nobody).
+`src/config/settings.py` raises unless `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_APP_TOKEN` and `FLASK_SECRET_KEY` are set, for every entry point. Optional: `GEMINI_API_KEY` (unset = regex-only parsing), `GEMINI_MODEL` (the code default `gemini-1.5-flash` is retired and returns 404, which silently drops every ETC to regex parsing; production sets `gemini-3.5-flash-lite`), `GEMINI_TEMPERATURE`, `DATABASE_TYPE` (`sqlite` default; production is `postgresql`) with `DATABASE_PATH` or `DATABASE_HOST/PORT/NAME/USER/PASSWORD`/`DATABASE_URL`, `ADMIN_USERNAME`/`ADMIN_PASSWORD`, `TIMEZONE`, `DEBUG`, `LOG_LEVEL`. Read elsewhere: `ADMIN_PORT` (admin app) and `ADMIN_SLACK_USER_IDS` (comma-separated Slack IDs allowed to run `/trigger-eod`; empty = nobody).
 
 
 ## Architecture
@@ -113,7 +113,7 @@ Two processes share one database and nothing else:
 - Schema changes: a new `src/database/migrations/versions/NNN_*.py` with `upgrade`/`downgrade`, branching on `db_manager.database_type`. Status and audit-action values are CHECK-constrained there and enumerated in `src/core/models.py`; change both.
 - Datetimes are stored as naive IST (`TIMESTAMP` without time zone) and the repository returns them IST-aware (`to_ist`). Use the helpers in `src/utils/timezone.py`.
 - Reminder changes go through `ReminderService`, which writes the audit row; calling the repository directly skips it.
-- Logging is the custom print-based `src/utils/logger.py` (`get_logger(name)`, with `.success()`); in production it goes to the journal.
+- Logging is the custom print-based `src/utils/logger.py` (`get_logger(name)`, with `.success()`). In production stdout goes to `/var/log/etc-moniter.log` and stderr to `/var/log/etc-moniter.err`, not the journal; the server's `.env` sets `PYTHONUNBUFFERED=1` so lines appear immediately.
 
 
 ## Non-obvious current behaviour
