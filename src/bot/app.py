@@ -1,9 +1,10 @@
 """Slack bot application entry point."""
+import os
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk import WebClient
 
-from config.settings import Settings
+from src.config.settings import Settings
 from src.database.db_manager import DBManager
 from src.database.repositories.reminder_repository import ReminderRepository
 from src.database.repositories.audit_repository import AuditRepository
@@ -25,6 +26,9 @@ from src.utils.logger import get_logger, init_logger
 
 
 logger = get_logger('SlackBot')
+
+# Flag file written by admin panel to pause message processing
+_BOT_PAUSE_FLAG = os.path.join(os.path.dirname(__file__), '..', '..', '.bot_paused')
 
 
 class SlackBot:
@@ -92,6 +96,9 @@ class SlackBot:
         slack_client = WebClient(token=settings.slack_bot_token)
         self.notification_service = NotificationService(slack_client)
 
+        # Store AI parser for morning summary rephrasing
+        self.ai_parser = ai_parser
+
         # Initialize scheduler
         logger.info('Initializing scheduler')
         self.scheduler = ReminderScheduler(reminder_repo=self.reminder_repo)
@@ -107,7 +114,8 @@ class SlackBot:
 
         self.command_handler = CommandHandler(
             reminder_service=self.reminder_service,
-            notification_service=self.notification_service
+            notification_service=self.notification_service,
+            ai_service=ai_parser
         )
 
         # Initialize Slack Bolt app
@@ -135,38 +143,26 @@ class SlackBot:
         # Message event handler - ONLY process thread replies (strict filtering)
         @self.app.event("message")
         def handle_message_event(body, event, say):
-            """Handle message events - ONLY thread replies (includes edited and deleted messages)."""
-            # Handle new messages, edited messages, and deleted messages
+            """Handle message events - thread replies, edits, and deletions."""
+            # Check if bot is paused via admin panel
+            if os.path.exists(_BOT_PAUSE_FLAG):
+                logger.info('[APP] Bot is paused - skipping message event')
+                return
+
+            # Handle different message subtypes
             subtype = event.get("subtype")
             is_edit = subtype == "message_changed"
             is_delete = subtype == "message_deleted"
 
             logger.info(f'[APP] Received message event - subtype: {subtype}, is_edit: {is_edit}, is_delete: {is_delete}')
 
-            # Handle deleted messages
+            # Step 1: Route deletion events immediately (handler will check DB)
             if is_delete:
-                previous_message = event.get("previous_message", {})
-                thread_ts = previous_message.get("thread_ts")
-                deleted_ts = event.get("deleted_ts")  # The timestamp of the deleted message
-                channel_id = event.get("channel")
-
-                logger.info(f'[APP] Deleted message - thread_ts: {thread_ts}, deleted_ts: {deleted_ts}')
-
-                # Only process if it was a thread reply
-                if thread_ts and deleted_ts and channel_id:
-                    logger.info('[APP] Passing deleted message to message handler')
-                    self.message_handler.handle_message_deleted(
-                        channel_id=channel_id,
-                        thread_ts=thread_ts,
-                        deleted_message_ts=deleted_ts,
-                        previous_message=previous_message
-                    )
-                else:
-                    logger.info('[APP] Deleted message not in thread - skipping')
+                logger.info('[APP] Deletion event - passing to message handler')
+                self.message_handler.handle_message(event, say)
                 return
 
-            # For edited messages, check thread_ts in event["message"]
-            # For new messages, check thread_ts directly in event
+            # Step 2: Extract thread_ts for new/edited messages
             if is_edit:
                 message_data = event.get("message", {})
                 thread_ts = message_data.get("thread_ts")
@@ -205,6 +201,16 @@ class SlackBot:
             """Handle /list-thread-reminders command."""
             self.command_handler.handle_list_thread_reminders(ack, respond, command)
 
+        @self.app.command("/etc-summary")
+        def handle_etc_summary_command(ack, respond, command):
+            """Handle /etc-summary command."""
+            self.command_handler.handle_etc_summary(ack, respond, command)
+
+        @self.app.command("/trigger-eod")
+        def handle_trigger_eod_command(ack, respond, command):
+            """Handle /trigger-eod command."""
+            self.command_handler.handle_trigger_eod(ack, respond, command)
+
         logger.success('Event handlers registered')
 
     def start(self):
@@ -227,6 +233,23 @@ class SlackBot:
             loaded_count = self.scheduler.load_pending_reminders(reminder_callback)
             logger.info(f'Loaded {loaded_count} pending reminders from database')
 
+            # Schedule daily morning summary at 9 AM IST
+            def morning_summary_callback():
+                """Callback for daily morning summary."""
+                self._send_morning_summaries()
+
+            self.scheduler.schedule_morning_summary(morning_summary_callback, hour=9, minute=0)
+            self.scheduler.schedule_morning_summary(morning_summary_callback, hour=9, minute=0)
+            logger.info('Scheduled daily morning summary at 09:00 IST')
+
+            # Schedule EOD follow-up check at 7 PM IST
+            def eod_check_callback():
+                """Callback for daily EOD follow-up check."""
+                self._send_eod_followups()
+
+            self.scheduler.schedule_eod_check(eod_check_callback, hour=19, minute=0)
+            logger.info('Scheduled daily EOD check at 19:00 IST')
+
             # Connect to Slack
             logger.info('Connecting to Slack via Socket Mode')
             self.handler.connect()
@@ -235,6 +258,77 @@ class SlackBot:
         except Exception as e:
             logger.error(f'Error starting bot: {e}', exc=e)
             raise
+
+    def _send_morning_summaries(self):
+        """Send morning summaries to all users with pending reminders.
+
+        Fetches all pending reminders, groups by user, and sends summaries.
+        Only includes reminders whose deadline is still in the future and falls
+        today or tomorrow (IST), so each task is summarised on the morning before
+        its deadline day and on the deadline day itself.
+        """
+        try:
+            from datetime import timedelta
+            from src.utils.timezone import now_ist, to_ist
+            logger.info('Starting morning summary generation')
+
+            # Get all pending reminders
+            pending_reminders = self.reminder_repo.get_pending()
+            current_time = now_ist()
+
+            # Summary window: today and tomorrow (IST calendar dates)
+            today = current_time.date()
+            summary_dates = (today, today + timedelta(days=1))
+
+            # Filter to reminders with future deadlines that fall in the summary window
+            future_reminders = []
+            for reminder in pending_reminders:
+                if reminder.deadline_datetime:
+                    from src.utils.timezone import make_aware
+                    deadline_time = reminder.deadline_datetime
+                    if deadline_time.tzinfo is None:
+                        deadline_time = make_aware(deadline_time)
+
+                    if deadline_time > current_time and to_ist(deadline_time).date() in summary_dates:
+                        future_reminders.append(reminder)
+
+            if not future_reminders:
+                logger.info('No pending reminders due today or tomorrow for morning summary')
+                return
+
+            # Group reminders by user
+            user_reminders = {}
+            for reminder in future_reminders:
+                if reminder.user_id not in user_reminders:
+                    user_reminders[reminder.user_id] = []
+                user_reminders[reminder.user_id].append(reminder)
+
+            # Send summary to each user
+            for user_id, reminders in user_reminders.items():
+                logger.info(f'Sending morning summary to {user_id} ({len(reminders)} tasks)')
+                self.notification_service.send_morning_summary(
+                    user_id,
+                    reminders,
+                    ai_service=self.ai_parser,
+                    due_soon=True
+                )
+
+            logger.success(f'Morning summaries sent to {len(user_reminders)} users')
+
+        except Exception as e:
+            logger.error(f'Error sending morning summaries: {e}', exc=e)
+
+    def _send_eod_followups(self):
+        """Send EOD follow-ups for unresponsive users.
+
+        Checks for reminders that were sent but haven't received a response.
+        """
+        try:
+            logger.info('Starting scheduled EOD follow-up check')
+            self.reminder_service.process_eod_followups(self.notification_service)
+
+        except Exception as e:
+            logger.error(f'Error sending EOD follow-ups: {e}', exc=e)
 
     def stop(self):
         """Stop the bot.

@@ -186,10 +186,105 @@ class ReminderService:
 
         logger.success(f'Updated reminder {existing.id}: {format_datetime_friendly(old_deadline)} -> {format_datetime_friendly(deadline.deadline_datetime)}')
 
-        # Return updated reminder
         return self.reminder_repo.get_by_id(existing.id)
+
+    def record_user_activity(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        user_id: str
+    ):
+        """Record that the user has replied in a thread after a reminder was sent.
+
+        Only updates last_user_update_at when:
+        - The reminder status is SENT
+        - The reminder was actually sent (reminder_sent_at or sent_at is set)
+
+        Args:
+            channel_id: Channel ID
+            thread_ts: Thread timestamp
+            user_id: User who replied
+        """
+        reminder = self.reminder_repo.get_by_composite_key(channel_id, thread_ts, user_id)
+
+        if not reminder or reminder.status != ReminderStatus.SENT:
+            return
+
+        sent_at = reminder.reminder_sent_at or reminder.sent_at
+        if not sent_at:
+            return
+
+        logger.info(f'Recording user activity for reminder {reminder.id}')
+        self.reminder_repo.update(reminder.id, {
+            'last_user_update_at': now_ist()
+        })
     
-    def cancel(self, reminder_id: int, cancelled_by: str) -> bool:
+    def get_pending_followups(self) -> List[Reminder]:
+        """Get reminders needing EOD follow-up.
+        
+        Returns:
+            List of reminders
+        """
+        return self.reminder_repo.get_pending_followups()
+    
+    def mark_followup_sent(self, reminder_id: int) -> bool:
+        """Mark EOD follow-up as sent.
+        
+        Args:
+            reminder_id: Reminder ID
+            
+        Returns:
+            True if successful
+        """
+        logger.info(f'Marking follow-up sent for reminder {reminder_id}')
+        
+        success = self.reminder_repo.update(reminder_id, {
+            'followup_sent_at': now_ist()
+        })
+        
+        if success:
+            audit = AuditLog(
+                reminder_id=reminder_id,
+                action=AuditAction.SENT,
+                performed_by='system',
+                performed_at=now_ist(),
+                metadata={'type': 'eod_followup'}
+            )
+            self.audit_repo.log(audit)
+
+        return success
+
+    def process_eod_followups(self, notification_service) -> int:
+        """Process EOD follow-ups using provided notification service.
+        
+        Args:
+            notification_service: Service to send notifications
+            
+        Returns:
+            Number of follow-ups sent
+        """
+        followups = self.get_pending_followups()
+        count = 0
+        
+        if not followups:
+            logger.info('No pending EOD follow-ups found')
+            return 0
+            
+        logger.info(f'Processing {len(followups)} EOD follow-ups')
+        
+        for reminder in followups:
+            if notification_service.send_followup(reminder):
+                self.mark_followup_sent(reminder.id)
+                count += 1
+                
+        logger.success(f'Processed {count} EOD follow-ups')
+        return count
+
+    def cancel(
+        self,
+        reminder_id: int,
+        cancelled_by: str
+    ) -> bool:
         """Cancel a reminder.
         
         Args:

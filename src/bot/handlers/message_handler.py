@@ -1,7 +1,7 @@
 """Message handler for processing Slack messages - Production Optimized."""
 from typing import Callable
 from concurrent.futures import ThreadPoolExecutor
-from src.core.models import ReminderContext
+from src.core.models import ReminderContext, ReminderStatus
 from src.services.deadline_service import DeadlineService
 from src.services.reminder_service import ReminderService
 from src.services.notification_service import NotificationService
@@ -62,9 +62,50 @@ class MessageHandler:
             say: Slack Bolt say function for responding
         """
         try:
-            # Check if this is an edited message
+            # Check if this is an edited or deleted message
             subtype = event.get("subtype")
             is_edit = subtype == "message_changed"
+            is_delete = subtype == "message_deleted"
+
+            if is_delete:
+                # Handle message deletion
+                prev_message = event.get("previous_message", {})
+                deleted_ts = prev_message.get("ts")
+                channel_id = event.get("channel")
+                
+                if not deleted_ts or not channel_id:
+                    return
+
+                logger.info(f'Processing DELETED message: {deleted_ts} in channel {channel_id}')
+                
+                user_id = prev_message.get("user")
+                thread_ts = prev_message.get("thread_ts")
+                
+                if not user_id or not thread_ts:
+                    logger.debug('Could not find user_id or thread_ts in deleted message event')
+                    # Fallback: try to find by channel and ts only in DB
+                    query = "SELECT * FROM reminders WHERE channel_id = ? AND message_ts = ?"
+                    rows = self.reminder_service.reminder_repo.db.fetch_all(query, (channel_id, deleted_ts))
+                    if rows:
+                        reminder = self.reminder_service.reminder_repo._row_to_reminder(rows[0])
+                    else:
+                        return
+                else:
+                    reminder = self.reminder_service.reminder_repo.find_by_message(
+                        channel_id, thread_ts, user_id, deleted_ts
+                    )
+
+                if reminder and reminder.status == ReminderStatus.PENDING:
+                    logger.info(f'Cancelling reminder {reminder.id} due to message deletion')
+                    self.reminder_service.cancel(reminder.id, "system_deletion")
+                    self.scheduler.cancel(reminder.job_id)
+                    
+                    # Send cancellation notification to user
+                    try:
+                        self.notification_service.send_cancellation(reminder)
+                    except Exception as e:
+                        logger.warning(f'Failed to send cancellation notification: {e}')
+                return
 
             if is_edit:
                 # For edited messages, data is in event["message"]
@@ -105,6 +146,13 @@ class MessageHandler:
             logger.info(f'  - Channel: {channel_id}')
             logger.info(f'  - Thread: {thread_ts}')
             logger.info(f'  - Message TS: {message_ts}')
+            
+            # Record user activity for EOD follow-up tracking
+            # We record activity for ANY thread reply, regardless of whether it contains an ETC
+            try:
+                self.reminder_service.record_user_activity(channel_id, thread_ts, user_id)
+            except Exception as e:
+                logger.warning(f'Failed to record user activity: {e}')
 
             # Step 2: Quick ETC indicator check
             has_etc = self.deadline_service.has_etc_indicator(text)
@@ -227,6 +275,13 @@ class MessageHandler:
 
             logger.info(f'Sending reminder {reminder.id}')
 
+            # CRITICAL: Check current database status before sending
+            # This handles cases where reminder was cancelled in UI or via message deletion
+            current_reminder = self.reminder_service.get_reminder(reminder.id)
+            if not current_reminder or current_reminder.status != ReminderStatus.PENDING:
+                logger.info(f'Skipping reminder {reminder.id} - current status is {current_reminder.status if current_reminder else "deleted"}')
+                return
+
             success = self.notification_service.send_reminder(reminder)
 
             if success:
@@ -247,67 +302,6 @@ class MessageHandler:
                     )
                 except:
                     pass
-
-    def handle_message_deleted(
-        self,
-        channel_id: str,
-        thread_ts: str,
-        deleted_message_ts: str,
-        previous_message: dict
-    ) -> None:
-        """Handle a deleted message event.
-
-        When a message containing an ETC is deleted, this method:
-        1. Finds the reminder associated with that message
-        2. Cancels the scheduled job
-        3. Marks the reminder as cancelled
-        4. Sends a cancellation notification to the thread
-
-        Args:
-            channel_id: Slack channel ID
-            thread_ts: Thread timestamp
-            deleted_message_ts: Timestamp of the deleted message
-            previous_message: The message content before deletion
-        """
-        try:
-            logger.info(f'Processing deleted message: {deleted_message_ts} in thread {thread_ts}')
-
-            user_id = previous_message.get("user")
-            if not user_id:
-                logger.warning('Deleted message has no user_id - skipping')
-                return
-
-            # Find reminder associated with this specific message
-            reminder = self.reminder_service.reminder_repo.find_by_message(
-                channel_id=channel_id,
-                thread_ts=thread_ts,
-                user_id=user_id,
-                message_ts=deleted_message_ts
-            )
-
-            if not reminder:
-                logger.debug(f'No active reminder found for deleted message {deleted_message_ts}')
-                return
-
-            logger.info(f'Found reminder {reminder.id} for deleted message - cancelling')
-
-            # Cancel the scheduled job first
-            job_id = reminder.job_id
-            self.scheduler.cancel(job_id)
-            logger.info(f'Cancelled scheduled job {job_id}')
-
-            # Mark reminder as cancelled in database
-            success = self.reminder_service.cancel(reminder.id, cancelled_by='message_deleted')
-
-            if success:
-                # Send cancellation notification to thread
-                self.notification_service.send_cancellation(reminder)
-                logger.success(f'Reminder {reminder.id} cancelled due to message deletion')
-            else:
-                logger.error(f'Failed to cancel reminder {reminder.id} in database')
-
-        except Exception as e:
-            logger.error(f'Error handling deleted message: {e}', exc=e)
 
     def __del__(self):
         """Cleanup executor on destruction."""
