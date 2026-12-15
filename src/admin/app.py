@@ -325,7 +325,7 @@ def main():
         logger.info(f'Starting admin panel on port {port} (debug={debug})')
 
         # Run app
-        app.run(host='0.0.0.0', port=port, debug=debug)
+        app.run(host='127.0.0.1', port=port, debug=debug)
 
     except Exception as e:
         logger.error(f'Fatal error starting admin panel: {e}', exc=e)
